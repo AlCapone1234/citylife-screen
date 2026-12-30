@@ -35,6 +35,7 @@
     "use strict";
 
     var DRIFT = 2.5;          // seconds it may be off before it's put right
+    var NEAR = 1;             // told to be somewhere this near, it isn't moved: every jump is seen
     var CHECK = 4000;         // how often that's looked at, milliseconds
     var TRIES = 3;            // put right this often in a row without it helping: it's left alone for REST checks
     var REST = 8;
@@ -117,6 +118,17 @@
     var YOUTUBE_ERRORS = { 2: "gone", 5: canShowLive() ? "unknown" : "codec", 100: "gone", 101: "embed", 150: "embed", 153: "unknown" };
     var YOUTUBE_STATES = { 0: "ended", 1: "playing", 2: "paused", 3: "loading" };
 
+    // The video itself is at this now. One that's to begin when it does counts from here.
+    function begun( on, state ) {
+        if ( on.fresh && state === "playing" ) {
+            // (An advert may just have started, which is seen a moment later: not yet, then.)
+            if ( isAdvert( on, 1, false ) ) return;
+            on.fresh = false;
+            setClock( on, on.at, on.paused );
+        }
+        tell( "state", state );
+    }
+
     function isLive( player ) {
         var data = player.getVideoData ? player.getVideoData() : null;
         return !!( data && data.isLive );
@@ -129,7 +141,7 @@
             if ( now !== on ) return;
             on.player = new YT.Player( "player", {
                 width: "100%", height: "100%", videoId: on.id,
-                playerVars: { autoplay: on.paused ? 0 : 1, controls: 0, start: Math.floor( position( on ) ), rel: 0,
+                playerVars: { autoplay: on.paused ? 0 : 1, controls: 0, start: Math.floor( on.fresh ? on.at : position( on ) ), rel: 0,
                     iv_load_policy: 3, disablekb: 1, fs: 0, playsinline: 1, origin: location.origin },
                 events: {
                     onReady: function() {
@@ -137,14 +149,14 @@
                         on.ready = true;
                         on.player.setVolume( Math.round( volume * 100 ) );
                         on.player.unMute();
-                        // (Getting ready took seconds: from where it should be by now.)
-                        on.player.seekTo( position( on ), true );
+                        // (Getting ready took seconds: from where it should be by now. Or it's to begin when it does.)
+                        if ( !on.fresh ) on.player.seekTo( position( on ), true );
                         if ( on.paused ) on.player.pauseVideo(); else on.player.playVideo();
                     },
                     onStateChange: function( e ) {
                         if ( now !== on || !YOUTUBE_STATES.hasOwnProperty( e.data ) ) return;
                         if ( e.data === 1 ) tell( "length", isLive( on.player ) ? 0 : on.player.getDuration() || 0 );
-                        if ( !on.advert ) tell( "state", YOUTUBE_STATES[e.data] );
+                        if ( !on.advert ) begun( on, YOUTUBE_STATES[e.data] );
                     },
                     onError: function( e ) {
                         if ( now !== on ) return;
@@ -159,7 +171,8 @@
     // Everybody in the room sees the same moment: put it right when it's off (a slow start, a stutter).
     setInterval( function() {
         var on = now;
-        if ( !on || on.site !== "youtube" || !on.ready || on.paused || on.advert || on.player.getPlayerState() !== 1 ) return;
+        if ( !on || on.site !== "youtube" || !on.ready || on.paused || on.fresh || on.advert ) return;
+        if ( on.player.getPlayerState() !== 1 ) return;
         if ( isLive( on.player ) ) return;
         var want = position( on ), length = on.player.getDuration() || 0;
         if ( length > 0 && want >= length ) return;
@@ -195,7 +208,7 @@
             tell( "state", "advert" );
         } else if ( !advert && on.advert && state !== -1 ) {
             on.advert = false;
-            tell( "state", YOUTUBE_STATES[state] || "loading" );
+            begun( on, YOUTUBE_STATES[state] || "loading" );
         }
         // (A click on it that wasn't on "Skip" stops it.)
         if ( advert && !on.paused && on.still === STUCK ) on.player.playVideo();
@@ -238,19 +251,22 @@
     var SITES = { youtube: youtube, twitch: twitch };
 
     window.tv = {
-        // Put something on: { site, id, at (seconds), paused, volume (0 to 1) }.
+        // Put something on: { site, id, at (seconds), paused, volume (0 to 1), fresh }. Its clock runs from now on, or,
+        // with fresh, from when the video itself begins (after an advert).
         play: function( what ) {
             clear();
             if ( !SITES[what.site] ) return tell( "error", "unknown" );
             volume = what.volume || 0;
             now = { site: what.site, id: String( what.id ), player: null, ready: false };
             setClock( now, what.at, what.paused );
+            now.fresh = !!what.fresh && !what.paused;
             tell( "state", "loading" );
             SITES[what.site]( now );
         },
         pause: function( at ) {
             if ( !now ) return;
             setClock( now, at, true );
+            now.fresh = false;
             if ( !now.ready ) return;
             if ( now.player.pauseVideo ) now.player.pauseVideo(), now.player.seekTo( now.at, true );
             else now.player.pause();
@@ -259,9 +275,11 @@
         resume: function( at ) {
             if ( !now ) return;
             setClock( now, at, false );
+            now.fresh = false;
             if ( !now.ready ) return;
-            if ( now.player.seekTo ) now.player.seekTo( now.at, true );
-            else if ( /^videos\//.test( now.id ) ) now.player.seek( now.at );
+            if ( now.player.seekTo ) {
+                if ( !now.advert && Math.abs( now.player.getCurrentTime() - at ) > NEAR ) now.player.seekTo( at, true );
+            } else if ( /^videos\//.test( now.id ) ) now.player.seek( now.at );
             if ( now.player.playVideo ) now.player.playVideo();
             else now.player.play();
         },
