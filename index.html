@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- YouTube wants to know which page its player is on: without this it answers "Error 153". -->
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex">
+<title>CityLife screen</title>
+<style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    #host, #host > *, #host iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+    /* CEF 86 has no "inset": the four sides, for it. */
+    #host, #host > *, #host iframe { top: 0; right: 0; bottom: 0; left: 0; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script>
+// The picture on a television in CityLife (a Garry's Mod gamemode): YouTube's and Twitch's own players, filling the
+// page. The game opens this page in its built-in browser and shows it on the TV. There's nothing of the game in it.
+//
+// It's a page on the web, and not one inside the game, because both players must know which site they're on.
+//
+// The game calls tv.play( … ), tv.pause( at ), tv.resume( at ), tv.volume( share ) and tv.stop(). What happens goes
+// back as citylife.event( name, value ), a function the game adds; in a normal browser it's written to the console.
+//
+//     ready    true or false: can this browser show H.264? Live streams need it, and GMod's own can't
+//     state    "loading", "playing", "paused", "ended" or "offline"
+//     length   seconds, once it's known; 0 for a live stream
+//     error    "gone" (no such video), "embed" (its owner lets it play on YouTube only), "codec" or "unknown"
+//
+// Written for Chrome 86, the browser in Garry's Mod.
+( function() {
+    "use strict";
+
+    var DRIFT = 2.5;          // seconds it may be off before it's put right
+    var CHECK = 4000;         // how often that's looked at, milliseconds
+    var PATIENCE = 9000;      // a player that isn't ready after this long is started once more, milliseconds
+    var host = document.getElementById( "host" );
+    var now = null;           // what's on: { site, id, player, clock, paused, volume, ready }
+    var volume = 0;
+
+    function tell( name, value ) {
+        if ( window.citylife && window.citylife.event ) window.citylife.event( name, value );
+        else console.log( name, value );
+    }
+
+    function canShowLive() {
+        return !!window.MediaSource
+            && MediaSource.isTypeSupported( 'video/mp4; codecs="avc1.4d401f, mp4a.40.2"' );
+    }
+
+    // Load a player's script once, then run `then`.
+    var scripts = {};
+    function withScript( url, isThere, then ) {
+        if ( isThere() ) return then();
+        if ( scripts[url] ) return scripts[url].push( then );
+        scripts[url] = [ then ];
+        var tag = document.createElement( "script" );
+        tag.src = url;
+        tag.onerror = function() {
+            delete scripts[url];
+            tell( "error", "unknown" );
+        };
+        document.head.appendChild( tag );
+        var wait = setInterval( function() {
+            if ( !isThere() ) return;
+            clearInterval( wait );
+            var list = scripts[url] || [];
+            delete scripts[url];
+            list.forEach( function( fn ) { fn(); } );
+        }, 50 );
+    }
+
+    // Where it should be now, in seconds. (Counted on this computer's own clock from when the game said so.)
+    function position( on ) {
+        return on.paused ? on.at : on.at + ( performance.now() - on.since ) / 1000;
+    }
+    function setClock( on, at, paused ) {
+        on.at = Math.max( 0, at || 0 );
+        on.since = performance.now();
+        on.paused = !!paused;
+    }
+
+    function clear() {
+        if ( now && now.player && now.player.destroy ) {
+            try { now.player.destroy(); } catch ( e ) { /* it's going anyway */ }
+        }
+        now = null;
+        host.innerHTML = "";
+    }
+    function slot() {
+        var div = document.createElement( "div" );
+        div.id = "player";
+        host.appendChild( div );
+        return div;
+    }
+
+    // A player that never says it's ready (it happens to the first one now and then) is started again, once.
+    function watch( on ) {
+        setTimeout( function() {
+            if ( now !== on || on.ready || on.failed ) return;
+            if ( on.again ) return tell( "error", "unknown" );
+            on.again = true;
+            host.innerHTML = "";
+            SITES[on.site]( on );
+        }, PATIENCE );
+    }
+
+    // ------------------------------------------------------------ YouTube
+
+    var YOUTUBE_ERRORS = { 2: "gone", 5: canShowLive() ? "unknown" : "codec", 100: "gone", 101: "embed", 150: "embed", 153: "unknown" };
+    var YOUTUBE_STATES = { 0: "ended", 1: "playing", 2: "paused", 3: "loading" };
+
+    function isLive( player ) {
+        var data = player.getVideoData ? player.getVideoData() : null;
+        return !!( data && data.isLive );
+    }
+
+    function youtube( on ) {
+        slot();
+        watch( on );
+        withScript( "https://www.youtube.com/iframe_api", function() { return window.YT && YT.loaded && YT.Player; }, function() {
+            if ( now !== on ) return;
+            on.player = new YT.Player( "player", {
+                width: "100%", height: "100%", videoId: on.id,
+                playerVars: { autoplay: on.paused ? 0 : 1, controls: 0, start: Math.floor( position( on ) ), rel: 0,
+                    iv_load_policy: 3, disablekb: 1, fs: 0, playsinline: 1, origin: location.origin },
+                events: {
+                    onReady: function() {
+                        if ( now !== on ) return;
+                        on.ready = true;
+                        on.player.setVolume( Math.round( volume * 100 ) );
+                        on.player.unMute();
+                        // (Getting ready took seconds: from where it should be by now.)
+                        on.player.seekTo( position( on ), true );
+                        if ( on.paused ) on.player.pauseVideo(); else on.player.playVideo();
+                    },
+                    onStateChange: function( e ) {
+                        if ( now !== on || !YOUTUBE_STATES.hasOwnProperty( e.data ) ) return;
+                        if ( e.data === 1 ) tell( "length", isLive( on.player ) ? 0 : on.player.getDuration() || 0 );
+                        tell( "state", YOUTUBE_STATES[e.data] );
+                    },
+                    onError: function( e ) {
+                        if ( now !== on ) return;
+                        on.failed = true;
+                        tell( "error", YOUTUBE_ERRORS[e.data] || "unknown" );
+                    }
+                }
+            } );
+        } );
+    }
+
+    // Everybody in the room sees the same moment: put it right when it's off (a slow start, a stutter).
+    setInterval( function() {
+        var on = now;
+        if ( !on || on.site !== "youtube" || !on.ready || on.paused || on.player.getPlayerState() !== 1 ) return;
+        if ( isLive( on.player ) ) return;
+        var want = position( on ), length = on.player.getDuration() || 0;
+        if ( length > 0 && want >= length ) return;
+        if ( Math.abs( on.player.getCurrentTime() - want ) > DRIFT ) on.player.seekTo( want, true );
+    }, CHECK );
+
+    // ------------------------------------------------------------ Twitch
+
+    function twitch( on ) {
+        slot();
+        watch( on );
+        withScript( "https://player.twitch.tv/js/embed/v1.js", function() { return window.Twitch && Twitch.Player; },
+            function() {
+                if ( now !== on ) return;
+                var past = /^videos\/(\d+)$/.exec( on.id );
+                var options = { width: "100%", height: "100%", parent: [ location.hostname ], autoplay: !on.paused,
+                    muted: false };
+                if ( past ) {
+                    options.video = "v" + past[1];
+                    options.time = Math.floor( position( on ) ) + "s";
+                } else options.channel = on.id;
+                var player = on.player = new Twitch.Player( "player", options );
+                player.addEventListener( Twitch.Player.READY, function() {
+                    if ( now !== on ) return;
+                    on.ready = true;
+                    player.setMuted( false );
+                    player.setVolume( volume );
+                } );
+                function says( event, state ) {
+                    player.addEventListener( event, function() { if ( now === on ) tell( "state", state ); } );
+                }
+                says( Twitch.Player.PLAYING, "playing" );
+                says( Twitch.Player.PAUSE, "paused" );
+                says( Twitch.Player.ENDED, "ended" );
+                says( Twitch.Player.OFFLINE, "offline" );
+            } );
+    }
+
+    // ------------------------------------------------------------ what the game calls
+
+    var SITES = { youtube: youtube, twitch: twitch };
+
+    window.tv = {
+        // Put something on: { site, id, at (seconds), paused, volume (0 to 1) }.
+        play: function( what ) {
+            clear();
+            if ( !SITES[what.site] ) return tell( "error", "unknown" );
+            volume = what.volume || 0;
+            now = { site: what.site, id: String( what.id ), player: null, ready: false };
+            setClock( now, what.at, what.paused );
+            tell( "state", "loading" );
+            SITES[what.site]( now );
+        },
+        pause: function( at ) {
+            if ( !now ) return;
+            setClock( now, at, true );
+            if ( !now.ready ) return;
+            if ( now.player.pauseVideo ) now.player.pauseVideo(), now.player.seekTo( now.at, true );
+            else now.player.pause();
+        },
+        // Go on from here (also: jump to here).
+        resume: function( at ) {
+            if ( !now ) return;
+            setClock( now, at, false );
+            if ( !now.ready ) return;
+            if ( now.player.seekTo ) now.player.seekTo( now.at, true );
+            else if ( /^videos\//.test( now.id ) ) now.player.seek( now.at );
+            if ( now.player.playVideo ) now.player.playVideo();
+            else now.player.play();
+        },
+        volume: function( share ) {
+            volume = share;
+            if ( now && now.ready ) now.player.setVolume( now.site === "youtube" ? Math.round( share * 100 ) : share );
+        },
+        stop: clear,
+        // The game has added its function: say what this browser can do.
+        hello: function() { tell( "ready", canShowLive() ); }
+    };
+} )();
+</script>
+</body>
+</html>
