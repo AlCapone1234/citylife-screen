@@ -39,6 +39,7 @@
     var TRIES = 3;            // put right this often in a row without it helping: it's left alone for REST checks
     var REST = 8;
     var LOOK = 500;           // how often it's seen whether an advert is on, milliseconds
+    var STUCK = 4;            // an advert that hasn't moved for this many looks is started again
     var PATIENCE = 9000;      // a player that isn't ready after this long is started once more, milliseconds
     var host = document.getElementById( "host" );
     var now = null;           // what's on: { site, id, player, clock, paused, volume, ready }
@@ -143,7 +144,7 @@
                     onStateChange: function( e ) {
                         if ( now !== on || !YOUTUBE_STATES.hasOwnProperty( e.data ) ) return;
                         if ( e.data === 1 ) tell( "length", isLive( on.player ) ? 0 : on.player.getDuration() || 0 );
-                        tell( "state", YOUTUBE_STATES[e.data] );
+                        if ( !on.advert ) tell( "state", YOUTUBE_STATES[e.data] );
                     },
                     onError: function( e ) {
                         if ( now !== on ) return;
@@ -158,27 +159,46 @@
     // Everybody in the room sees the same moment: put it right when it's off (a slow start, a stutter).
     setInterval( function() {
         var on = now;
-        if ( !on || on.site !== "youtube" || !on.ready || on.paused || on.player.getPlayerState() !== 1 ) return;
+        if ( !on || on.site !== "youtube" || !on.ready || on.paused || on.advert || on.player.getPlayerState() !== 1 ) return;
         if ( isLive( on.player ) ) return;
         var want = position( on ), length = on.player.getDuration() || 0;
         if ( length > 0 && want >= length ) return;
         if ( Math.abs( on.player.getCurrentTime() - want ) <= DRIFT ) return on.tries = 0;
-        // (A line too slow for it, or an advert in the middle: jumping again and again would only make it worse.)
+        // (A line too slow for it: jumping again and again would only make it worse.)
         on.tries = ( on.tries || 0 ) + 1;
         if ( on.tries > TRIES + REST ) on.tries = 0;
         if ( on.tries <= TRIES ) on.player.seekTo( want, true );
     }, CHECK );
 
-    // An advert before the video: YouTube says "not started" (-1) all through it, though its time goes on. It has to be
-    // seen, and whoever is at the TV has to be able to press YouTube's own "Skip".
+    // Is an advert on? The API doesn't say so. Its player does by the way: what plays has another length than the video
+    // (not in the documentation, so it may be gone one day). Failing that: before a video YouTube says "not started"
+    // (-1) all through an advert, though the time goes on.
+    function isAdvert( on, state, moves ) {
+        var plays = on.player.playerInfo && on.player.playerInfo.progressState;
+        var length = on.player.getDuration() || 0;
+        if ( plays && plays.duration > 0 && length > 0 ) return !isLive( on.player ) && Math.abs( plays.duration - length ) > 2;
+        on.moved = state !== -1 ? 0 : moves ? ( on.moved || 0 ) + 1 : on.moved || 0;
+        return on.moved > 1;
+    }
+
+    // An advert has to be seen, and whoever is at the TV has to be able to press YouTube's own "Skip" on it.
     setInterval( function() {
         var on = now;
         if ( !on || on.site !== "youtube" || !on.ready ) return;
-        var time = on.player.getCurrentTime() || 0, gone = time - on.seen;
+        var state = on.player.getPlayerState(), time = on.player.getCurrentTime() || 0;
+        var moves = time > on.seen && time < on.seen + 2;
+        on.still = time === on.seen ? ( on.still || 0 ) + 1 : 0;
         on.seen = time;
-        if ( on.player.getPlayerState() !== -1 ) return on.moved = 0;
-        on.moved = gone > 0 && gone < 2 ? ( on.moved || 0 ) + 1 : on.moved || 0;
-        if ( on.moved === 2 ) tell( "state", "advert" );
+        var advert = isAdvert( on, state, moves );
+        if ( advert && !on.advert ) {
+            on.advert = true;
+            tell( "state", "advert" );
+        } else if ( !advert && on.advert && state !== -1 ) {
+            on.advert = false;
+            tell( "state", YOUTUBE_STATES[state] || "loading" );
+        }
+        // (A click on it that wasn't on "Skip" stops it.)
+        if ( advert && !on.paused && on.still === STUCK ) on.player.playVideo();
     }, LOOK );
 
     // ------------------------------------------------------------ Twitch
